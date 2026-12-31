@@ -187,6 +187,7 @@ INDICATOR_LED_OFF_VALUES = (2, 3, 4, 0)
 
 # Human-readable model names (optional but useful for logs/debug).
 hardware_list = {
+    "0151": "Smart Aircon Controller for Daikin - PC214AC/DK/BTAM",
     "0102": "Gateway G3 - SGW3BTAM",
     "0111": "Gateway - SGW/BT",
     "2213": "Smart Switch G3 - SWL600BTAM",
@@ -230,6 +231,7 @@ hardware_list = {
 
 # Unified model capability truth.
 MODEL_CAPABILITIES: Dict[str, Dict[str, Any]] = {
+    "0151": {"supports_ac": True},
     "0102": {
         "is_gateway": True,
         "supports_local_inventory_53216": True,
@@ -839,6 +841,7 @@ def get_model_capabilities(model_no: str) -> Dict[str, Any]:
         "supports_photocell_sensor": bool(caps.get("supports_photocell_sensor", False)),
         "supports_timer": bool(caps.get("supports_timer", False)),
         "is_fan": bool(caps.get("is_fan", False)),
+        "supports_ac": bool(caps.get("supports_ac", False)),
         "fan_speed_count": coerce_fan_speed_count(caps.get("fan_speed_count")),
         "supports_fan_light": bool(caps.get("supports_fan_light", False)),
         "supports_fan_timer": bool(caps.get("supports_fan_timer", False)),

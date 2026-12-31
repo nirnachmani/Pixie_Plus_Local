@@ -9,6 +9,7 @@ from datetime import timedelta
 from functools import partial
 import json
 import logging
+from time import monotonic
 from typing import Any, Callable, Iterable
 
 from homeassistant.config_entries import ConfigEntry
@@ -22,6 +23,7 @@ from homeassistant.helpers.event import async_track_time_change, async_track_tim
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator, UpdateFailed
 
+from .pixie_ac import AC_ROOM_MAX_AGE_SECONDS, AC_ROOM_POLL_SECONDS
 from .pixie_ble import (
     BT_STATE_NO_WORKING_PROXY,
     BT_STATE_READY,
@@ -954,7 +956,7 @@ async def async_cleanup_orphaned_registry_entries(
         "plug_socket_led_indicator", "plug_usb_led_indicator",
         "plug_all_devices_control", "plug_led_refresh_settings",
         "sensor_led_indicator", "learn_brightness_threshold",
-        "fan", "fan_light", "fan_sleep_timer",
+        "fan", "fan_light", "fan_sleep_timer", "climate",
         "fan_sleep_enabled", "fan_sleep_duration", "fan_sleep_fade",
         "fan_sleep_expected_result", "fan_sleep_refresh_settings",
     )
@@ -973,6 +975,8 @@ async def async_cleanup_orphaned_registry_entries(
             continue
         valid_device_ids.update(_physical_device_identifier_variants(record))
         for key in endpoint_keys:
+            if key == "climate" and not record.capabilities.supports_ac:
+                continue
             if key == "fan_light" and not record.capabilities.supports_fan_light:
                 continue
             if key in {"fan_sleep_timer", "fan_sleep_enabled", "fan_sleep_fade"}:
@@ -1318,6 +1322,10 @@ class PixiePlusConfigEntryRuntimeData(PixieProvisioningMixin):
     power_poll_remove: Callable[[], None] | None = None
     power_poll_inflight: set[int] = field(default_factory=set)
     last_power_poll_requested_at: dict[int, float] = field(default_factory=dict)
+    ac_room_poll_remove: Callable[[], None] | None = None
+    ac_room_poll_task: asyncio.Task[None] | None = None
+    ac_room_poll_due: dict[str, float] = field(default_factory=dict)
+    ac_room_expired_at: dict[str, float] = field(default_factory=dict)
     config_refresh_requested: set[tuple[int, str]] = field(default_factory=set)
     config_refresh_last_presence: dict[int, str] = field(default_factory=dict)
     ble_runtime_suspend_count: int = 0
@@ -2416,6 +2424,59 @@ class PixiePlusConfigEntryRuntimeData(PixieProvisioningMixin):
                 )
         LOGGER.debug("%sStarted power meter polling", self._log_prefix)
 
+    def start_ac_room_polling(self) -> None:
+        """Schedule room reads for this entry, not for individual HA entities."""
+        if self.ac_room_poll_remove is not None or self.entry.pref_disable_polling:
+            return
+        self.ac_room_poll_remove = async_track_time_interval(
+            self.coordinator.hass, self._handle_ac_room_poll_tick, timedelta(seconds=1),
+        )
+        self._handle_ac_room_poll_tick()
+
+    @callback
+    def _handle_ac_room_poll_tick(self, _now=None) -> None:
+        inventory = self.pixie_runtime.inventory
+        if inventory is None:
+            return
+        now = monotonic()
+        records = {physical_device_identifier(rec): rec for rec in inventory.devices_by_id.values()
+                   if rec.capabilities.supports_ac}
+        expired = {
+            key: reading.received_at for key, rec in records.items()
+            if (reading := rec.runtime.ac_room_reading) is not None and reading.temperature is not None
+            and now - reading.received_at >= AC_ROOM_MAX_AGE_SECONDS
+        }
+        newly_expired = any(self.ac_room_expired_at.get(key) != received_at for key, received_at in expired.items())
+        self.ac_room_expired_at = expired
+        if newly_expired:
+            self.coordinator.async_set_updated_data(inventory)
+
+        if not self.is_any_runtime_healthy():
+            self.ac_room_poll_due.clear()
+            return
+        online = {key: rec.id for key, rec in records.items() if rec.runtime.presence == "online"}
+        self.ac_room_poll_due = {key: due for key, due in self.ac_room_poll_due.items() if key in online}
+        if self.ac_room_poll_task is not None and not self.ac_room_poll_task.done():
+            return
+        # Send at most one per tick. Oldest due first spreads multiple ACs
+        # over successive ticks and doesn't bunch up requests on startup.
+        due = [(self.ac_room_poll_due.get(key, 0.0), device_id, key) for key, device_id in online.items()]
+        if not due:
+            return
+        when, device_id, key = min(due)
+        if when <= now:
+            self.ac_room_poll_due[key] = now + AC_ROOM_POLL_SECONDS
+            self.ac_room_poll_task = self.coordinator.hass.async_create_task(self._async_poll_ac_room(device_id))
+
+    async def _async_poll_ac_room(self, device_id: int) -> None:
+        """Send a read; the common receive path applies the independent reply."""
+        try:
+            await self.async_send_local_command(
+                self.coordinator.hass, command_device_id=device_id, command_ac_action="read_room",
+            )
+        except Exception:
+            LOGGER.debug("%sPixie AC room read failed for device %s", self._log_prefix, device_id, exc_info=True)
+
     def is_tcp_runtime_healthy(self) -> bool:
         """Return True when the TCP runtime session is currently usable."""
         runtime_session = self.pixie_runtime.runtime_session
@@ -2672,6 +2733,16 @@ class PixiePlusConfigEntryRuntimeData(PixieProvisioningMixin):
                 self.power_poll_remove = None
             self.power_poll_inflight.clear()
             self.last_power_poll_requested_at.clear()
+            if self.ac_room_poll_remove is not None:
+                self.ac_room_poll_remove()
+                self.ac_room_poll_remove = None
+            if self.ac_room_poll_task is not None:
+                self.ac_room_poll_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.ac_room_poll_task
+                self.ac_room_poll_task = None
+            self.ac_room_poll_due.clear()
+            self.ac_room_expired_at.clear()
             await self._async_flush_inventory_snapshot_save(reason="shutdown")
             for handle in self.pending_contact_resets.values():
                 handle.cancel()

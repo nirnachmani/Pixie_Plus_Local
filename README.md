@@ -58,8 +58,11 @@ The current code includes support for these models:
 - Blind and Signal Control - PC206BS/R/BTAM
 - Contact Sensor Transceiver - PC100CS/R/BTAM
 - Hunter Pacific ceiling fan
+- Smart Aircon Controller for Daikin - PC214AC/DK/BTAM
 
 Hunter Pacific models `0615`, `0915`, and `5715` are supported. Model `0615` has six speeds and no light or sleep controls; `0915` and `5715` use nine speeds. Model `5715` also exposes its fan-light controls.
+
+The Daikin controller provides one climate entity with Off, Cool, Heat, Dry and Fan Only, plus Auto, Low, Medium and High fan speeds. Cool and Heat accept 17–31 °C in 1 °C steps. Room temperature is read from the controller once a minute while reachable, including when the AC is off. Power, mode, fan speed and setpoint follow device reports. If a Daikin mode master restricts other units, their entities reflect the modes the units actually report; the integration does not infer a master or forward commands between units.
 
 ## Installation
 
