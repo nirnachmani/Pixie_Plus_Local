@@ -305,9 +305,8 @@ async def _async_remove_stale_ble_only_owner_by_mac(
     dev_reg = dr.async_get(hass)
     stale_devices = [
         device.id
-        for device in dev_reg.devices.values()
-        if entry.entry_id in device.config_entries
-        and any(
+        for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id)
+        if any(
             domain == DOMAIN
             and (
                 identifier == physical_identifier
@@ -808,6 +807,16 @@ def parent_device_identifier(inventory: PixieInventory) -> str | None:
     return gateway_device_identifier(inventory)
 
 
+def _entry_device_by_identifier(
+    registry: dr.DeviceRegistry, entry_id: str, identifier: tuple[str, str],
+) -> dr.DeviceEntry | None:
+    """Resolve a device only within its Pixie config entry."""
+    if (lookup := getattr(registry, "async_get_device_by_identifier", None)) is not None:
+        return lookup(identifier, entry_id)
+    return next((device for device in dr.async_entries_for_config_entry(registry, entry_id)
+                 if identifier in device.identifiers), None)
+
+
 def physical_device_identifier(record: DeviceRecord) -> str:
     """Return the stable identifier for one physical device."""
     if record.mac:
@@ -1032,9 +1041,7 @@ async def async_cleanup_orphaned_registry_entries(
             canonical_by_alias[alias] = canonical
 
     devices_by_canonical: dict[str, list[dr.DeviceEntry]] = {}
-    for device in dev_reg.devices.values():
-        if entry.entry_id not in device.config_entries:
-            continue
+    for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
         matched_canonical = None
         for ident_domain, ident_value in device.identifiers:
             if ident_domain != DOMAIN:
@@ -1082,9 +1089,8 @@ async def async_cleanup_orphaned_registry_entries(
 
     stale_devices = [
         device.id
-        for device in dev_reg.devices.values()
-        if entry.entry_id in device.config_entries
-        and device.id not in duplicate_device_ids
+        for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id)
+        if device.id not in duplicate_device_ids
         and not any(
             domain == DOMAIN and str(identifier) in valid_device_ids
             for domain, identifier in device.identifiers
@@ -1112,6 +1118,7 @@ async def async_register_device_topology(
     gateway = inventory.gateway
     ble_only = _entry_inventory_mode(entry) == INVENTORY_MODE_BLE_ADVERTISEMENT
     parent_identifier = None if ble_only else parent_device_identifier(inventory)
+    parent = None
     if parent_identifier is not None:
         gateway_kwargs = {
             "config_entry_id": entry.entry_id,
@@ -1120,7 +1127,7 @@ async def async_register_device_topology(
             "name": gateway.model_name or "Pixie Gateway" if gateway else "Pixie Gateway",
             "model": gateway.model_name if gateway else "Pixie Gateway",
         }
-        device_registry.async_get_or_create(**gateway_kwargs)
+        parent = device_registry.async_get_or_create(**gateway_kwargs)
 
     for record in inventory.devices_by_id.values():
         if record.capabilities.is_gateway:
@@ -1133,8 +1140,11 @@ async def async_register_device_topology(
             "name": record.name,
             "model": hardware_list.get(record.model_no, record.model_no),
         }
-        if parent_identifier is not None:
-            kwargs["via_device"] = (domain, parent_identifier)
+        if parent is not None:
+            if hasattr(device_registry, "async_get_device_by_identifier"):
+                kwargs["via_device_id"] = parent.id
+            else:  # Core before single-entry device ownership only accepts via_device.
+                kwargs["via_device"] = (domain, parent_identifier)
         if version_text := _firmware_version_text(record.version):
             kwargs["sw_version"] = version_text
         device_registry.async_get_or_create(**kwargs)
@@ -1194,7 +1204,14 @@ class PixiePlusCoordinatorEntity(CoordinatorEntity[PixieInventory]):
         if self.endpoint.device_translation_key is not None:
             info["translation_key"] = self.endpoint.device_translation_key
         if self.endpoint.via_device_identifier is not None:
-            info["via_device"] = (self.domain, self.endpoint.via_device_identifier)
+            parent_identifier = (self.domain, self.endpoint.via_device_identifier)
+            registry = dr.async_get(self.coordinator.hass)
+            if hasattr(registry, "async_get_device_by_identifier"):
+                parent = _entry_device_by_identifier(registry, self.runtime_data.entry.entry_id, parent_identifier)
+                if parent is not None:
+                    info["via_device_id"] = parent.id
+            else:
+                info["via_device"] = parent_identifier
         if version_text := _firmware_version_text(record.version):
             info["sw_version"] = version_text
         return info
@@ -1457,7 +1474,8 @@ class PixiePlusConfigEntryRuntimeData(PixieProvisioningMixin):
             new_name = str(new_record.name or "").strip()
             if not new_name:
                 continue
-            device = device_registry.async_get_device({(DOMAIN, physical_device_identifier(new_record))})
+            device = _entry_device_by_identifier(device_registry, self.entry.entry_id,
+                                                 (DOMAIN, physical_device_identifier(new_record)))
             if device is None:
                 continue
             if str(getattr(device, "name_by_user", None) or "").strip() == new_name:
@@ -2144,7 +2162,8 @@ class PixiePlusConfigEntryRuntimeData(PixieProvisioningMixin):
         self.coordinator.async_set_updated_data(inventory)
         device_registry = dr.async_get(self.coordinator.hass)
         for record in changed_records:
-            device = device_registry.async_get_device({(DOMAIN, physical_device_identifier(record))})
+            device = _entry_device_by_identifier(device_registry, self.entry.entry_id,
+                                                 (DOMAIN, physical_device_identifier(record)))
             if device is not None and (version_text := _firmware_version_text(record.version)):
                 device_registry.async_update_device(device.id, sw_version=version_text)
         await async_register_device_topology(self.coordinator.hass, self.entry, inventory, domain=DOMAIN)

@@ -64,8 +64,6 @@ Hunter Pacific models `0615`, `0915`, and `5715` are supported. Model `0615` has
 
 The Daikin controller provides one climate entity with Off, Cool, Heat, Dry and Fan Only, plus Auto, Low, Medium and High fan speeds. Cool and Heat accept 17–31 °C in 1 °C steps. Room temperature is read from the controller once a minute while reachable, including when the AC is off. Power, mode, fan speed and setpoint follow device reports. If a Daikin mode master restricts other units, their entities reflect the modes the units actually report; the integration does not infer a master or forward commands between units.
 
-On ducted systems with AirTouch 5, [Auto Off](https://airtouch.net.au/wp-content/uploads/2022/08/AirTouch-5-Installer-Manual.pdf) can turn the AC back off immediately when all zones are off. Enable an appropriate zone through AirTouch before requesting Cool or Heat in Pixie. Pixie Plus Local reports the resulting state and does not open zones or override AirTouch's settings.
-
 ## Installation
 
 ### Marketplace (Home Assistant 2026.11 and later)

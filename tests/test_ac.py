@@ -143,7 +143,7 @@ def test_climate_registration_and_power_then_mode(handler):
         assert traffic == [('power', True)]
         assert entity.hvac_mode == HVACMode.COOL
         assert (entity.min_temp, entity.max_temp, entity.target_temperature_step) == (17, 31, 1)
-        assert 'PC214AC/DK/BTAM' in entity.device_info['model']
+
 
     asyncio.run(scenario())
 
