@@ -44,9 +44,11 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
 from .pixie_protocol import PixieEnvelope, PixieMessage, PixieCrypto
+from .pixie_ac import AcRoomReading, ac_command, decode_ac_status
 from .pixie_inventory import (
     GatewayIdentity,
     PixieInventory,
+    online_value_is_online,
     supports_outlet_runtime_config,
     supports_plug_led_settings,
     supports_sensor_advanced_settings,
@@ -1096,6 +1098,13 @@ class PixieAuthHandler:
             dev_id = int.from_bytes(raw[3:5], byteorder="little")
             data_start = d3_pos + 4
             rec = self.inventory.devices_by_id.get(dev_id) if self.inventory else None
+            if rec and rec.capabilities.supports_ac and flag_byte == 0xb9:
+                if d3_pos != 7 or len(raw) != 20 or raw[11:13] != b"\x00\x00":
+                    return None
+                temperature = int.from_bytes(raw[13:15], "little", signed=True)
+                decoded["kind"] = "ac_room_temperature"
+                decoded["records"] = [{"id": dev_id, "temperature": temperature if temperature < 99 else None}]
+                return decoded
             if rec and rec.capabilities.supports_power_metering and flag_byte == 0xbf and len(raw) >= data_start + 9:
                 subtype = int(raw[data_start])
                 payload = raw[data_start + 1 : data_start + 9]
@@ -1388,6 +1397,7 @@ class PixieAuthHandler:
             return decoded
 
         if len(raw) >= 14 and raw[7:10] == b"\xdc\x11\x02":
+            decoded["opcode"] = "dc1102"
             dc_records: List[Dict[str, Any]] = []
             mesh_status_records: List[Dict[str, Any]] = []
             for offset in range(10, len(raw) - 3, 4):
@@ -1504,6 +1514,16 @@ class PixieAuthHandler:
             return 0
 
         payload_meta = payload_meta or {}
+        if kind == "ac_room_temperature":
+            if not self.inventory or not records:
+                return 0
+            reply = records[0]
+            updated = self.inventory.apply_device_update(
+                reply["id"], source=source, ac_room_reading=AcRoomReading(reply["temperature"], time.monotonic()),
+            )
+            if updated is not None and notify_inventory:
+                self._notify_inventory_updated()
+            return int(updated is not None)
         if kind == "fan_sleep_settings":
             if not self.inventory:
                 return 0
@@ -1905,6 +1925,20 @@ class PixieAuthHandler:
                 )
                 self._notify_unknown_device_update(dev_id)
                 self._log_debug("Inventory: unknown dev_id=%s (not in inventory)", dev_id)
+                continue
+
+            if rec.capabilities.supports_ac:
+                if decoded.get("opcode") != "dc1102":
+                    continue
+                online = first.get("online")
+                updated = self.inventory.apply_device_update(
+                    dev_id, source=source, online=online,
+                    ac_status=decode_ac_status(first) if online_value_is_online(online) else None,
+                )
+                if updated is not None:
+                    applied += 1
+                    if notify_inventory:
+                        self._notify_inventory_updated()
                 continue
 
             value_byte = first.get("value_byte")
@@ -4268,6 +4302,22 @@ class PixieAuthHandler:
                 log_args=log_args,
             )
 
+        if (ac_action := command_kwargs.get("command_ac_action")) is not None:
+            if not rec.capabilities.supports_ac:
+                raise PixieAuthError(f"Model {rec.model_no} does not support AC commands")
+            try:
+                opcode, payload, repeat = ac_command(str(ac_action), command_kwargs.get("command_ac_value"))
+            except ValueError as exc:
+                raise PixieAuthError(str(exc)) from exc
+            target = f"ac_{ac_action}"
+            packet = _packet(self._build_shifted_prefix_command_hex(
+                device_id, opcode, payload, counter_attr="_command_counter", minimum_counter=0x10,
+            ), tcp_repeat=repeat)
+            return PixieCoreCommandPlan(
+                device_id=device_id, target=target, packets=(packet,),
+                result={"target": target, "device_id": device_id},
+            )
+
         if command_raw_hexes is not None:
             packets: list[PixieCoreCommandPacket] = []
             for index, raw_hex in enumerate(command_raw_hexes):
@@ -5585,6 +5635,8 @@ class PixieAuthHandler:
             command_fan_sleep_duration: Optional[int] = None,
             command_fan_sleep_fade: Optional[bool] = None,
             command_fan_sleep_expected_result: Optional[int] = None,
+            command_ac_action: Optional[str] = None,
+            command_ac_value: Any = None,
             command_raw_hexes: Optional[Tuple[str, ...]] = None,
             command_raw_target: Optional[str] = None,
             command_raw_repeat: int = 0,
@@ -5651,6 +5703,8 @@ class PixieAuthHandler:
                 "command_fan_sleep_duration": command_fan_sleep_duration,
                 "command_fan_sleep_fade": command_fan_sleep_fade,
                 "command_fan_sleep_expected_result": command_fan_sleep_expected_result,
+                "command_ac_action": command_ac_action,
+                "command_ac_value": command_ac_value,
                 "command_raw_hexes": command_raw_hexes,
                 "command_raw_target": command_raw_target,
                 "command_raw_repeat": command_raw_repeat,

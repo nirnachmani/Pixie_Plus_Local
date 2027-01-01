@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 import json
 import logging
 
+from .pixie_ac import AcRoomReading, AcStatus, decode_ac_status
 from .pixie_value_profiles import (
     DEFAULT_FAN_SPEED_COUNT,
     coerce_fan_speed_count,
@@ -128,7 +129,7 @@ def derive_is_on_from_state(
     
     For sensor-capable devices (supports_sensor), relay directly indicates on/off state.
     """
-    if capabilities.supports_cover:
+    if capabilities.supports_cover or capabilities.supports_ac:
         return None
 
     if capabilities.is_fan and isinstance(fan_speed, int):
@@ -228,6 +229,8 @@ class RuntimeState:
     online: Any = None
     presence: str = "offline"
     is_on: Optional[bool] = None
+    ac_status: AcStatus | None = None
+    ac_room_reading: AcRoomReading | None = None
     br: Optional[int] = None
     last_nonzero_br: Optional[int] = None
     cct: Optional[int] = None
@@ -457,6 +460,8 @@ class DeviceStateStore:
         source: str,
         online: Any = STATE_UNSET,
         presence: Any = STATE_UNSET,
+        ac_status: AcStatus | None = None,
+        ac_room_reading: AcRoomReading | None = None,
         br: Any = STATE_UNSET,
         cct: Any = STATE_UNSET,
         rgb: Any = STATE_UNSET,
@@ -666,16 +671,23 @@ class DeviceStateStore:
         if raw is not STATE_UNSET:
             runtime.raw = raw
 
-        runtime.is_on = derive_is_on_from_state(
-            inv_rec.capabilities,
-            runtime.br,
-            runtime.r,
-            runtime.mode,
-            runtime.relay,
-            runtime.armed,
-            runtime.contact_active,
-            runtime.fan_speed,
-        )
+        if inv_rec.capabilities.supports_ac:
+            if ac_status is not None:
+                runtime.ac_status = ac_status
+                runtime.is_on = ac_status.is_on
+            if ac_room_reading is not None:
+                runtime.ac_room_reading = ac_room_reading
+        else:
+            runtime.is_on = derive_is_on_from_state(
+                inv_rec.capabilities,
+                runtime.br,
+                runtime.r,
+                runtime.mode,
+                runtime.relay,
+                runtime.armed,
+                runtime.contact_active,
+                runtime.fan_speed,
+            )
         runtime.last_source = source
         runtime.last_updated_ms = updated_ms if updated_ms is not None else int(datetime.now().timestamp() * 1000)
         return runtime
@@ -708,6 +720,13 @@ class DeviceStateStore:
 
             present_ids.add(dev_id)
             online_value = rec_data.get("online")
+            if inv_rec.capabilities.supports_ac:
+                if self.apply_device_update(
+                    devices_by_id, dev_id, source=source, online=online_value, updated_ms=now_ms,
+                    ac_status=decode_ac_status(rec_data) if online_value_is_online(online_value) else None,
+                ) is not None:
+                    applied += 1
+                continue
             update_br = STATE_UNSET
             update_cct = STATE_UNSET
             update_rgb = STATE_UNSET
@@ -1023,6 +1042,7 @@ class DeviceCapabilities:
     supports_photocell_sensor: bool = False
     supports_timer: bool = False
     is_fan: bool = False
+    supports_ac: bool = False
     fan_speed_count: int = DEFAULT_FAN_SPEED_COUNT
     supports_fan_light: bool = False
     supports_fan_timer: bool = False
@@ -1076,6 +1096,7 @@ class DeviceCapabilities:
             "supports_photocell_sensor": self.supports_photocell_sensor,
             "supports_timer": self.supports_timer,
             "is_fan": self.is_fan,
+            "supports_ac": self.supports_ac,
             "fan_speed_count": self.fan_speed_count,
             "supports_fan_light": self.supports_fan_light,
             "supports_fan_timer": self.supports_fan_timer,
@@ -1131,6 +1152,7 @@ class DeviceCapabilities:
             supports_photocell_sensor=bool(data.get("supports_photocell_sensor", False)),
             supports_timer=bool(data.get("supports_timer", False)),
             is_fan=bool(data.get("is_fan", False)),
+            supports_ac=bool(data.get("supports_ac", False)),
             fan_speed_count=coerce_fan_speed_count(data.get("fan_speed_count")),
             supports_fan_light=bool(data.get("supports_fan_light", False)),
             supports_fan_timer=bool(data.get("supports_fan_timer", False)),
@@ -1202,6 +1224,7 @@ class DeviceRecord:
         model_no = str(data.get("model_no") or "")
         capabilities = DeviceCapabilities.from_dict(dict(data.get("capabilities") or {}))
         model_caps = get_model_capabilities(model_no)
+        capabilities.supports_ac = model_caps["supports_ac"]
         if not capabilities.is_gateway:
             capabilities.is_gateway = bool(model_caps.get("is_gateway", False))
         if capabilities.is_gateway:
@@ -1330,6 +1353,7 @@ class PixieInventory:
         cap.supports_photocell_sensor = model_caps["supports_photocell_sensor"]
         cap.supports_timer = model_caps["supports_timer"]
         cap.is_fan = model_caps["is_fan"]
+        cap.supports_ac = model_caps["supports_ac"]
         cap.fan_speed_count = int(model_caps["fan_speed_count"])
         cap.supports_fan_light = model_caps["supports_fan_light"]
         cap.supports_fan_timer = model_caps["supports_fan_timer"]
